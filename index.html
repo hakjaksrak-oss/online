@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+    <meta charset="UTF-8">
+    <title>Space Invaders Online - 2 Komputery</title>
+    <style>
+        body {
+            margin: 0; padding: 0;
+            background-color: #111; color: white;
+            font-family: 'Courier New', Courier, monospace;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            height: 100vh; overflow: hidden;
+        }
+        #network-panel {
+            margin-bottom: 15px; padding: 10px;
+            background: #222; border: 1px solid #444;
+            border-radius: 5px; text-align: center;
+        }
+        input, button {
+            font-family: monospace; padding: 5px 10px;
+            background: #333; color: #fff; border: 1px solid #555;
+            margin: 5px; cursor: pointer;
+        }
+        button:hover { background: #555; }
+        canvas {
+            background-color: #000; border: 2px solid #fff;
+            box-shadow: 0 0 15px rgba(255, 255, 255, 0.2);
+        }
+        .status { color: #ffeb3b; font-weight: bold; margin: 5px 0; }
+    </style>
+</head>
+<body>
+
+    <div id="network-panel">
+        <h2>SPACE INVADERS MULTIPLAYER</h2>
+        <div><strong>Twój ID:</strong> <span id="my-id" style="color: #00ff00;">Generowanie...</span></div>
+        <div style="margin-top: 10px;">
+            <input type="text" id="peer-id-input" placeholder="Wklej ID partnera">
+            <button id="connect-btn">Połącz z Hostem (Gracz 2)</button>
+        </div>
+        <div class="status" id="connection-status">Oczekiwanie na sieć...</div>
+        <p style="font-size: 11px; color: #aaa; margin: 5px 0 0 0;">
+            Host (Zielony): A/D + Spacja | Klient (Niebieski): Strzałki + Strzałka w Górę
+        </p>
+    </div>
+
+    <canvas id="gameCanvas" width="800" height="500"></canvas>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.4.7/peerjs.min.js"></script>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // --- OBSŁUGA SIECI (P2P) ---
+        const peer = new Peer(); 
+        let conn = null;
+        let isHost = true; // Domyślnie zakładamy, że gracz jest hostem dopóki się z kimś nie połączy
+
+        const statusEl = document.getElementById('connection-status');
+        const myIdEl = document.getElementById('my-id');
+        const connectBtn = document.getElementById('connect-btn');
+        const idInput = document.getElementById('peer-id-input');
+
+        peer.on('open', (id) => {
+            myIdEl.innerText = id;
+            statusEl.innerText = "Wyślij swój ID drugiemu graczowi lub wklej jego ID poniżej.";
+        });
+
+        // Scenariusz A: Ktoś łączy się do nas (My jesteśmy Hostem / Graczem 1)
+        peer.on('connection', (connection) => {
+            conn = connection;
+            isHost = true;
+            setupNetworkEvents();
+        });
+
+        // Scenariusz B: My klikamy połącz (My jesteśmy Klientem / Graczem 2)
+        connectBtn.addEventListener('click', () => {
+            const targetId = idInput.value.trim();
+            if (targetId) {
+                statusEl.innerText = "Łączenie...";
+                conn = peer.connect(targetId);
+                isHost = false;
+                setupNetworkEvents();
+            }
+        });
+
+        function setupNetworkEvents() {
+            conn.on('open', () => {
+                statusEl.innerText = isHost ? "Połączono! Jesteś GRACZEM 1 (Zielony)" : "Połączono! Jesteś GRACZEM 2 (Niebieski)";
+                statusEl.style.color = "#00ff00";
+                if (isHost) initGame(); // Host inicjuje stan początkowy
+                gameLoop();
+            });
+
+            conn.on('data', (data) => {
+                if (isHost) {
+                    // Host odbiera pozycję i akcje od Klienta (Gracza 2)
+                    if (data.type === 'clientUpdate') {
+                        player2.x = data.x;
+                        if (data.shoot && player2.cooldown === 0) {
+                            bullets.push({ x: player2.x + player2.width/2 - 2, y: player2.y - 10, color: player2.color, fromPlayer: true });
+                            player2.cooldown = 25;
+                        }
+                    }
+                } else {
+                    // Klient odbiera cały stan gry wyliczony przez Hosta i go tylko rysuje
+                    if (data.type === 'gameState') {
+                        syncGameState(data);
+                    }
+                }
+            });
+        }
+
+        // --- LOGIKA GRY ---
+        const keys = {};
+        window.addEventListener('keydown', e => keys[e.code] = true);
+        window.addEventListener('keyup', e => keys[e.code] = false);
+
+        let player1 = { x: 200, y: 450, width: 40, height: 20, color: '#00ff00', cooldown: 0 };
+        let player2 = { x: 500, y: 450, width: 40, height: 20, color: '#00ffff', cooldown: 0 };
+        let invaders = [];
+        let bullets = [];
+        let score = 0;
+        let gameOver = false;
+        let invaderDirection = 1;
+        let invaderSpeed = 1;
+
+        function initGame() {
+            invaders = [];
+            bullets = [];
+            score = 0;
+            gameOver = false;
+            // Generowanie kosmitów
+            for (let row = 0; row < 4; row++) {
+                for (let col = 0; col < 10; col++) {
+                    invaders.push({
+                        x: col * 60 + 80,
+                        y: row * 40 + 50,
+                        width: 35,
+                        height: 25,
+                        alive: true
+                    });
+                }
+            }
+        }
+
+        function syncGameState(state) {
+            player1.x = state.p1x;
+            player2.x = state.p2x;
+            invaders = state.invaders;
+            bullets = state.bullets;
+            score = state.score;
+            gameOver = state.gameOver;
+        }
+
+        function updateGame() {
+            if (gameOver) return;
+
+            // --- Ruch Gracza 1 (Tylko Host steruje P1) ---
+            if (isHost) {
+                if (keys['KeyA'] && player1.x > 0) player1.x -= 5;
+                if (keys['KeyD'] && player1.x + player1.width < canvas.width) player1.x += 5;
+                if (player1.cooldown > 0) player1.cooldown--;
+                if (keys['Space'] && player1.cooldown === 0) {
+                    bullets.push({ x: player1.x + player1.width/2 - 2, y: player1.y - 10, color: player1.color, fromPlayer: true });
+                    player1.cooldown = 25;
+                }
+                if (player2.cooldown > 0) player2.cooldown--; // Cooldown klienta liczony na hoście
+            } 
+            // --- Ruch Gracza 2 (Tylko Klient steruje P2 i wysyła dane do Hosta) ---
+            else {
+                let moved = false;
+                if (keys['ArrowLeft'] && player2.x > 0) { player2.x -= 5; moved = true; }
+                if (keys['ArrowRight'] && player2.x + player2.width < canvas.width) { player2.x += 5; moved = true; }
+                
+                let wantsToShoot = false;
+                if (keys['ArrowUp'] && player2.cooldown === 0) {
+                    wantsToShoot = true;
+                    player2.cooldown = 25; // Lokalny pakiet blokady
+                }
+                if (player2.cooldown > 0) player2.cooldown--;
+
+                // Klient wysyła swoje klawisze/pozycję do Hosta
+                conn.send({
+                    type: 'clientUpdate',
+                    x: player2.x,
+                    shoot: wantsToShoot
+                });
+            }
+
+            // --- Cała fizyka świata liczona jest wyłącznie przez HOSTA ---
+            if (isHost) {
+                // Ruch pocisków
+                bullets.forEach((b, index) => {
+                    b.y += b.fromPlayer ? -6 : 4;
+                    if (b.y < 0 || b.y > canvas.height) bullets.splice(index, 1);
+                });
+
+                // Ruch kosmitów
+                let changeDir = false;
+                invaders.forEach(inv => {
+                    if (!inv.alive) return;
+                    inv.x += invaderSpeed * invaderDirection;
+                    if (inv.x + inv.width > canvas.width || inv.x < 0) changeDir = true;
+                    
+                    // Strzał kosmity (losowy)
+                    if (Math.random() < 0.001) {
+                        bullets.push({ x: inv.x + inv.width/2, y: inv.y + inv.height, color: '#ff3333', fromPlayer: false });
+                    }
+
+                    // Przegrana - kosmici dotarli do graczy
+                    if (inv.y + inv.height >= player1.y) gameOver = true;
+                });
+
+                if (changeDir) {
+                    invaderDirection *= -1;
+                    invaders.forEach(inv => inv.y += 15);
+                }
+
+                // Kolizje pocisków
+                bullets.forEach((b, bIdx) => {
+                    if (b.fromPlayer) {
+                        // Gracz trafia kosmitę
+                        invaders.forEach(inv => {
+                            if (inv.alive && b.x > inv.x && b.x < inv.x + inv.width && b.y > inv.y && b.y < inv.y + inv.height) {
+                                inv.alive = false;
+                                bullets.splice(bIdx, 1);
+                                score += 10;
+                            }
+                        });
+                    } else {
+                        // Kosmita trafia Gracza 1 lub Gracza 2
+                        if (b.x > player1.x && b.x < player1.x + player1.width && b.y > player1.y && b.y < player1.y + player1.height) {
+                            gameOver = true;
+                        }
+                        if (b.x > player2.x && b.x < player2.x + player2.width && b.y > player2.y && b.y < player2.y + player2.height) {
+                            gameOver = true;
+                        }
+                    }
+                });
+
+                // Sprawdzenie wygranej (brak żywych kosmitów)
+                if (invaders.length > 0 && invaders.every(inv => !inv.alive)) {
+                    initGame(); // Nowa fala, trudniej!
+                    invaderSpeed += 0.5;
+                }
+
+                // Host wysyła zaktualizowany świat do Klienta
+                conn.send({
+                    type: 'gameState',
+                    p1x: player1.x,
+                    p2x: player2.x,
+                    invaders: invaders,
+                    bullets: bullets,
+                    score: score,
+                    gameOver: gameOver
+                });
+            }
+        }
+
+        function drawGame() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Rysowanie graczy
+            ctx.fillStyle = player1.color;
+            ctx.fillRect(player1.x, player1.y, player1.width, player1.height);
+            ctx.fillStyle = player2.color;
+            ctx.fillRect(player2.x, player2.y, player2.width, player2.height);
+
+            // Rysowanie kosmitów
+            invaders.forEach(inv => {
+                if (!inv.alive) return;
+                ctx.fillStyle = '#ff3333';
+                ctx.fillRect(inv.x, inv.y, inv.width, inv.height);
+                // Oczy kosmity
+                ctx.fillStyle = '#000';
+                ctx.fillRect(inv.x + 5, inv.y + 5, 5, 5);
+                ctx.fillRect(inv.x + inv.width - 10, inv.y + 5, 5, 5);
+            });
+
+            // Rysowanie pocisków
+            bullets.forEach(b => {
+                ctx.fillStyle = b.color;
+                ctx.fillRect(b.x, b.y, 4, 12);
+            });
+
+            // Wynik i UI
+            ctx.fillStyle = '#fff';
+            ctx.font = '18px monospace';
+            ctx.fillText(`WYNIK KOOPERACJI: ${score}`, 20, 30);
+
+            if (gameOver) {
+                ctx.fillStyle = 'rgba(0,0,0,0.8)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#ff0000';
+                ctx.font = '40px monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2);
+                ctx.font = '20px monospace';
+                ctx.fillStyle = '#fff';
+                ctx.fillText("Odśwież stronę (F5), aby zagrać ponownie", canvas.width / 2, canvas.height / 2 + 50);
+                ctx.textAlign = 'left';
+            }
+        }
+
+        function gameLoop() {
+            updateGame();
+            drawGame();
+            requestAnimationFrame(gameLoop);
+        }
+    </script>
+</body>
+</html>
